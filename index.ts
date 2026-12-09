@@ -7787,6 +7787,33 @@ export default {
           return jsonResponse(r, r?.ok === false ? 400 : 200, ch);
         }
 
+        // -------- a agenda do lancamento
+        //
+        // Tres rotas de leitura e escrita da lista de e-mails datados.
+        // O `slug` sempre vem da tela, nunca do corpo: assim nao da
+        // para, de dentro da tela de um lancamento, gravar na agenda
+        // de outro por um corpo malformado.
+        if (partes[1] === 'email-agenda' && req.method === 'GET') {
+          const r = await db.rpc('dash_agenda_lancamento', { p: { lancamento: slug } });
+          return jsonResponse(r, r?.ok === false ? 400 : 200, ch);
+        }
+
+        if (partes[1] === 'email-agenda' && req.method === 'POST') {
+          const corpo: any = await req.json().catch(() => ({}));
+          const r = await db.rpc('salvar_agenda_email', {
+            p: { ...corpo, lancamento: slug },
+          });
+          return jsonResponse(r, r?.ok === false ? 400 : 200, ch);
+        }
+
+        if (partes[1] === 'email-agenda-copiar' && req.method === 'POST') {
+          const corpo: any = await req.json().catch(() => ({}));
+          const r = await db.rpc('copiar_agenda_email', {
+            p: { de: corpo?.de, para: slug },
+          });
+          return jsonResponse(r, r?.ok === false ? 400 : 200, ch);
+        }
+
         // -------- o botao "enviar agora"
         //
         // Existe para voce nao esperar a virada da hora quando esta
