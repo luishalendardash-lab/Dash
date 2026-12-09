@@ -6633,6 +6633,279 @@ function intervalo(periodo: string, de?: string | null, ate?: string | null) {
 // =====================================================================
 // ROTEADOR
 // =====================================================================
+// ===== E-MAIL: envio pelo Resend =====
+
+/**
+ * A configuracao do Resend, vinda de Ajustes > Integracoes.
+ *
+ * O `segredoIntegracao` ja devolve o `config` junto com o segredo, e
+ * guarda por 60 segundos — entao isto nao vira uma consulta por lote.
+ */
+async function emailConfigResend(db: any): Promise<any> {
+  const k = await segredoIntegracao('resend', 'api_key', db);
+  const cfg = k?.config || {};
+  return {
+    ativa: !!k?.ativa,
+    chave: (k?.valor || '').trim(),
+    remetente: (cfg.remetente || '').trim(),
+    responder: (cfg.responder || '').trim(),
+    base: (cfg.base || '').replace(/\/+$/, ''),
+  };
+}
+
+/**
+ * Troca os marcadores do corpo pelo dado do lead.
+ *
+ * `{{link_sair}}` nao e opcional: provedor grande (Gmail, Yahoo) exige
+ * descadastro visivel em envio de massa, e sem ele a entrega despenca
+ * independente do conteudo.
+ */
+function emailTrocarMarcadores(texto: string, dados: Record<string, string>): string {
+  if (!texto) return '';
+  return texto.replace(/\{\{\s*([a-z_]+)\s*\}\}/gi, (inteiro, chave) => {
+    const v = dados[String(chave).toLowerCase()];
+    return v === undefined ? inteiro : v;
+  });
+}
+
+function emailPrimeiroNome(nome: string): string {
+  const limpo = (nome || '').trim();
+  if (!limpo) return '';
+  return limpo.split(/\s+/)[0];
+}
+
+async function emailHashCurto(texto: string): Promise<string> {
+  const b = new TextEncoder().encode(texto);
+  const h = await crypto.subtle.digest('SHA-256', b);
+  return [...new Uint8Array(h)].slice(0, 16)
+    .map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Manda um lote de ate 100 pelo Resend.
+ *
+ * A resposta vem como `data: [{id}, ...]` NA MESMA ORDEM do pedido —
+ * e so por isso da para casar cada id com a linha da fila. Se um dia o
+ * Resend mudar isso, o mapeamento quebra em silencio, entao a contagem
+ * e conferida antes de usar.
+ *
+ * `Idempotency-Key`: se o Worker morrer depois de o Resend aceitar e
+ * antes de gravar o resultado, uma repeticao com a mesma chave nao
+ * manda de novo. E a unica protecao real contra e-mail duplicado num
+ * ponto que o banco nao alcanca.
+ */
+async function emailEnviarLote(cfg: any, itens: any[]): Promise<any[]> {
+  if (!cfg.chave) throw new Error('a chave do Resend nao esta em Integracoes');
+  if (!cfg.remetente) throw new Error('o remetente nao esta em Integracoes');
+  if (!cfg.base) throw new Error('o endereco da dash nao esta em Integracoes');
+
+  // o nome de exibicao do remetente global, para herdar quando o
+  // e-mail tiver endereco proprio e nao tiver nome
+  const nomeGlobal = (cfg.remetente.match(/^\s*(.+?)\s*</) || [])[1] || '';
+
+  const corpo = itens.map((it) => {
+    const linkSair = `${cfg.base}/e/${encodeURIComponent(it.cod || '')}`;
+    const dados: Record<string, string> = {
+      nome: it.nome || '',
+      primeiro_nome: emailPrimeiroNome(it.nome || ''),
+      email: it.para || '',
+      link_sair: linkSair,
+    };
+
+    // O endereco do proprio e-mail manda, quando existe — serve para
+    // mandar algo em nome de outra marca. Mas o NOME de exibicao cai
+    // para o global quando o registro nao traz um: sem isto a caixa de
+    // entrada mostra "luis@dominio.com.br" pelado em vez de
+    // "Luis Alencar", e e-mail sem nome de remetente tem menos
+    // abertura e mais marcacao de spam.
+    const remetente = it.de_email
+      ? ((it.de_nome || nomeGlobal)
+          ? `${it.de_nome || nomeGlobal} <${it.de_email}>`
+          : it.de_email)
+      : cfg.remetente;
+
+    return {
+      from: remetente,
+      to: [it.para],
+      subject: emailTrocarMarcadores(it.assunto || '', dados),
+      html: emailTrocarMarcadores(it.html || '', dados),
+      text: emailTrocarMarcadores(it.texto || '', dados) || undefined,
+      reply_to: it.responder_para || cfg.responder || undefined,
+      headers: {
+        // Descadastro em um clique. O `List-Unsubscribe-Post` e o que
+        // faz o Gmail mostrar o botao proprio dele no topo da mensagem,
+        // em vez de o leitor procurar o link no rodape — ou marcar
+        // spam, que e o que custa reputacao.
+        'List-Unsubscribe': `<${linkSair}>`,
+        'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+      },
+    };
+  });
+
+  const chave = await emailHashCurto(itens.map((i) => i.id).sort().join(','));
+
+  const r = await fetch('https://api.resend.com/emails/batch', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cfg.chave}`,
+      'Content-Type': 'application/json',
+      'Idempotency-Key': `lote-${chave}`,
+    },
+    body: JSON.stringify(corpo),
+  });
+
+  const txt = await r.text();
+
+  if (!r.ok) {
+    // o lote inteiro falhou: devolve o mesmo erro para cada linha, para
+    // o banco recolocar todas na fila
+    return itens.map((it) => ({
+      id: it.id, ok: false, erro: `resend ${r.status}: ${txt.slice(0, 150)}`,
+    }));
+  }
+
+  let d: any = {};
+  try { d = JSON.parse(txt); } catch { d = {}; }
+  const ids: any[] = Array.isArray(d?.data) ? d.data : [];
+
+  // Se a contagem nao bater, NAO casa por posicao: marcar o id do
+  // fulano na linha do sicrano embaralharia o relatorio inteiro e nao
+  // teria conserto depois. Os e-mails sairam, so ficam sem rastreio.
+  if (ids.length !== itens.length) {
+    return itens.map((it) => ({ id: it.id, ok: true, provedor_id: null }));
+  }
+
+  return itens.map((it, i) => ({
+    id: it.id, ok: true, provedor_id: ids[i]?.id || null,
+  }));
+}
+
+/**
+ * Confere a assinatura do webhook do Resend (padrao Svix).
+ *
+ * Sem isto a rota e um buraco aberto: qualquer um que descubra a URL
+ * marca a base inteira como bounce e derruba a lista de e-mail do
+ * cliente. Nao e exagero — a rota precisa ser publica para o Resend
+ * alcancar.
+ */
+async function emailWebhookValido(req: Request, corpoTexto: string, db: any): Promise<boolean> {
+  const g = await segredoIntegracao('resend', 'webhook_secret', db);
+  const segredo = (g?.valor || '').trim();
+  if (!segredo) return false;
+
+  const id = req.headers.get('svix-id') || '';
+  const ts = req.headers.get('svix-timestamp') || '';
+  const assin = req.headers.get('svix-signature') || '';
+  if (!id || !ts || !assin) return false;
+
+  // Janela de 5 minutos. Sem ela, uma chamada legitima capturada hoje
+  // pode ser reenviada daqui a um mes e ainda ser aceita.
+  const agora = Math.floor(Date.now() / 1000);
+  if (Math.abs(agora - Number(ts)) > 300) return false;
+
+  const bruto = segredo.startsWith('whsec_') ? segredo.slice(6) : segredo;
+  let chaveBytes: Uint8Array;
+  try {
+    chaveBytes = Uint8Array.from(atob(bruto), (c) => c.charCodeAt(0));
+  } catch { return false; }
+
+  const chave = await crypto.subtle.importKey(
+    'raw', chaveBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign(
+    'HMAC', chave, new TextEncoder().encode(`${id}.${ts}.${corpoTexto}`));
+  const esperado = btoa(String.fromCharCode(...new Uint8Array(sig)));
+
+  // o header traz uma ou mais, no formato "v1,xxxx v1,yyyy"
+  return assin.split(' ').some((parte) => {
+    const v = parte.split(',')[1] || '';
+    // comparacao de tempo constante: comparar com === vaza o tamanho do
+    // prefixo igual e, com paciencia, a assinatura
+    if (v.length !== esperado.length) return false;
+    let dif = 0;
+    for (let i = 0; i < v.length; i++) dif |= v.charCodeAt(i) ^ esperado.charCodeAt(i);
+    return dif === 0;
+  });
+}
+
+function emailPaginaSair(titulo: string, texto: string, botao?: string): Response {
+  const html = `<!doctype html><html lang="pt-BR"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${titulo}</title><style>
+:root{color-scheme:light dark}
+body{margin:0;min-height:100vh;display:grid;place-items:center;
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  background:#f6f7f9;color:#17191c;padding:24px}
+@media (prefers-color-scheme:dark){body{background:#121417;color:#e8eaed}
+  .cx{background:#1b1e22!important;border-color:#2a2e34!important}}
+.cx{background:#fff;border:1px solid #e3e6ea;border-radius:14px;
+  padding:34px 30px;max-width:430px;width:100%;text-align:center}
+h1{font-size:19px;margin:0 0 10px}
+p{font-size:14.5px;line-height:1.6;opacity:.82;margin:0}
+button{margin-top:22px;width:100%;padding:13px;font-size:15px;font-weight:600;
+  border:0;border-radius:9px;background:#c62828;color:#fff;cursor:pointer;
+  font-family:inherit}
+button:hover{background:#a81f1f}
+</style></head><body><div class="cx">
+<h1>${titulo}</h1><p>${texto}</p>
+${botao ? `<form method="POST"><button type="submit">${botao}</button></form>` : ''}
+</div></body></html>`;
+  return new Response(html, {
+    status: 200,
+    headers: { 'Content-Type': 'text/html; charset=utf-8' },
+  });
+}
+
+/**
+ * Esvazia a fila de e-mail.
+ *
+ * Nao para no primeiro lote: pega de 100 em 100 ate acabar ou ate o
+ * orcamento de tempo estourar. E o que permite a base inteira sair num
+ * tique so, sem precisar mexer no cron.
+ */
+async function emailEsvaziarFila(db: any, tetoMs = 240000) {
+  const cfg = await emailConfigResend(db);
+
+  // Recusa ANTES de mandar, e nao no meio. Mandar 15 mil e-mails com
+  // link de descadastro quebrado nao tem como desfazer.
+  if (!cfg.ativa) return { erro: 'integracao do Resend desligada', mandados: 0 };
+  if (!cfg.chave) return { erro: 'falta a chave do Resend', mandados: 0 };
+  if (!cfg.remetente) return { erro: 'falta o remetente', mandados: 0 };
+  if (!cfg.base) return { erro: 'falta o endereco da dash', mandados: 0 };
+
+  const comeco = Date.now();
+  let mandados = 0, falhas = 0, lotes = 0;
+
+  while (Date.now() - comeco < tetoMs) {
+    const r: any = await db.rpc('email_lote', { p: { limite: 100 } });
+    const lote: any[] = Array.isArray(r?.lote) ? r.lote : [];
+    if (!lote.length) break;
+
+    lotes++;
+    let itens: any[];
+    try {
+      itens = await emailEnviarLote(cfg, lote);
+    } catch (e: any) {
+      itens = lote.map((it: any) => ({
+        id: it.id, ok: false, erro: String(e?.message || e).slice(0, 150),
+      }));
+    }
+
+    await db.rpc('email_resultado', { p: { itens } });
+    mandados += itens.filter((i) => i.ok).length;
+    falhas  += itens.filter((i) => !i.ok).length;
+
+    // O limite do Resend e 10 chamadas por segundo. 150ms entre lotes
+    // deixa folga e ainda da centenas de e-mails por segundo.
+    if (Number(r?.restam || 0) > 0) {
+      await new Promise((ok) => setTimeout(ok, 150));
+    } else {
+      break;
+    }
+  }
+
+  return { mandados, falhas, lotes };
+}
+
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
@@ -6674,7 +6947,7 @@ export default {
             supabase_url: !!env.SUPABASE_URL,
             supabase_key: !!env.SUPABASE_SERVICE_KEY,
             anon_key: !!env.SUPABASE_ANON_KEY,
-            versao: 'v117-fluxo-setas',
+            versao: 'v119-email-resend',
             webhook_secret: env.WEBHOOK_SECRET ? `${env.WEBHOOK_SECRET.length} chars` : false,
             debug_token: !!env.DEBUG_TOKEN,
             lancamento_padrao: env.LANCAMENTO_PADRAO || false,
@@ -7327,6 +7600,65 @@ export default {
         });
       }
 
+      // ---- descadastro: /e/{codigo}
+      //
+      // GET mostra a pagina com o botao. POST descadastra.
+      //
+      // A separacao importa: cliente de e-mail abre link sozinho para
+      // pre-visualizar e para checar seguranca. Se o GET ja
+      // descadastrasse, a base sairia da lista sem ninguem clicar em
+      // nada. O POST tambem atende o botao do proprio Gmail, que e o
+      // que o `List-Unsubscribe-Post` promete.
+      if (partes[0] === 'e' && partes[1]) {
+        const codigo = decodeURIComponent(partes[1]);
+
+        if (req.method === 'POST') {
+          const r: any = await db.rpc('email_descadastrar', { p: { codigo } });
+          if (r?.ok === false) {
+            return emailPaginaSair('Link invalido',
+              'Esse link de descadastro nao vale mais. Se continuar recebendo, responda o e-mail que a gente tira na mao.');
+          }
+          return emailPaginaSair('Pronto, voce saiu',
+            'Nao vamos mais mandar e-mail para esse endereco. Pode fechar esta pagina.');
+        }
+
+        return emailPaginaSair('Sair da lista',
+          'Clique abaixo para parar de receber nossos e-mails neste endereco.',
+          'Quero sair da lista');
+      }
+
+      // ---- eventos do Resend: /webhook/resend
+      if (partes[0] === 'webhook' && partes[1] === 'resend' && req.method === 'POST') {
+        const texto = await req.text();
+
+        if (!(await emailWebhookValido(req, texto, db))) {
+          // 401 e nao 404: o Resend reapresenta o que falhou, e o
+          // painel dele mostra o erro — o que faz voce descobrir o
+          // segredo errado em vez de perder evento em silencio
+          return jsonResponse({ ok: false, erro: 'assinatura invalida' }, 401);
+        }
+
+        let corpo: any = {};
+        try { corpo = JSON.parse(texto); } catch { corpo = {}; }
+
+        const tipo = String(corpo?.type || '').replace(/^email\./, '');
+        const dados = corpo?.data || {};
+        const para = Array.isArray(dados?.to) ? dados.to[0] : dados?.to;
+
+        ctx.waitUntil(db.rpc('email_evento', {
+          p: {
+            tipo,
+            provedor_id: dados?.email_id || dados?.id || null,
+            para: para || null,
+            detalhe: dados?.bounce?.message || dados?.reason || null,
+          },
+        }).catch(() => {}));
+
+        // responde 200 na hora: o Resend considera falha o que demora,
+        // e reenvia — o que duplicaria o evento
+        return jsonResponse({ ok: true });
+      }
+
       if (partes[0] === 'api') {
         // -------- login: o front nunca fala direto com o Supabase
         if (partes[1] === 'login' && req.method === 'POST') {
@@ -7409,6 +7741,104 @@ export default {
         }
 
         // -------- lançamentos
+        // -------- e-mail: tudo que a tela le
+        if (partes[1] === 'emails' && req.method === 'GET') {
+          const r = await db.rpc('dash_emails', { p: { lancamento: slug } });
+          return jsonResponse(r, r?.ok === false ? 400 : 200, ch);
+        }
+
+        if (partes[1] === 'email' && req.method === 'POST') {
+          const corpo: any = await req.json().catch(() => ({}));
+          const r = await db.rpc('salvar_email', {
+            p: { ...corpo, lancamento: slug },
+          });
+          return jsonResponse(r, r?.ok === false ? 400 : 200, ch);
+        }
+
+        if (partes[1] === 'email-funil' && req.method === 'POST') {
+          const corpo: any = await req.json().catch(() => ({}));
+          const r = await db.rpc('salvar_funil_email', {
+            p: { ...corpo, lancamento: slug },
+          });
+          return jsonResponse(r, r?.ok === false ? 400 : 200, ch);
+        }
+
+        // conta o segmento sem mandar nada: e o numero que a tela
+        // mostra antes de liberar o botao de disparar
+        if (partes[1] === 'email-segmento' && req.method === 'POST') {
+          const corpo: any = await req.json().catch(() => ({}));
+          const r = await db.rpc('email_tamanho_segmento', {
+            p: { ...corpo, lancamento: slug },
+          });
+          return jsonResponse(r, r?.ok === false ? 400 : 200, ch);
+        }
+
+        if (partes[1] === 'email-disparar' && req.method === 'POST') {
+          const corpo: any = await req.json().catch(() => ({}));
+          const r = await db.rpc('disparar_email', {
+            p: { ...corpo, lancamento: slug },
+          });
+          return jsonResponse(r, r?.ok === false ? 400 : 200, ch);
+        }
+
+        if (partes[1] === 'email-inscrever' && req.method === 'POST') {
+          const corpo: any = await req.json().catch(() => ({}));
+          const r = await db.rpc('email_inscrever_funil', { p: corpo });
+          return jsonResponse(r, r?.ok === false ? 400 : 200, ch);
+        }
+
+        // -------- o botao "enviar agora"
+        //
+        // Existe para voce nao esperar a virada da hora quando esta
+        // olhando a tela. Responde na hora e esvazia a fila por tras,
+        // porque esperar 15 mil e-mails com o navegador aberto daria
+        // tempo esgotado na cara do cliente.
+        if (partes[1] === 'email-enviar-agora' && req.method === 'POST') {
+          const cfg = await emailConfigResend(db);
+          if (!cfg.ativa || !cfg.chave || !cfg.remetente || !cfg.base) {
+            return jsonResponse({ ok: false,
+              erro: 'configure o Resend em Ajustes > Integracoes antes de enviar',
+            }, 400, ch);
+          }
+          ctx.waitUntil((async () => {
+            try {
+              await db.rpc('email_tique', { p: {} });
+              await emailEsvaziarFila(db);
+            } catch (e) {
+              console.log('[email] enviar-agora', String(e));
+            }
+          })());
+          return jsonResponse({ ok: true, aviso: 'enviando' }, 200, ch);
+        }
+
+        // -------- diagnostico: por que nao saiu
+        //
+        // A tela pergunta isto antes de deixar disparar. Diz o que
+        // falta pelo nome, em vez de o cliente descobrir que nada saiu
+        // meia hora depois.
+        if (partes[1] === 'email-saude' && req.method === 'GET') {
+          const cfg = await emailConfigResend(db);
+          const g = await segredoIntegracao('resend', 'webhook_secret', db);
+          const r = await db.rpc('dash_emails', { p: { lancamento: slug } });
+
+          const falta: string[] = [];
+          if (!cfg.ativa) falta.push('a integracao do Resend esta desligada');
+          if (!cfg.chave) falta.push('falta a chave da API');
+          if (!cfg.remetente) falta.push('falta o remetente');
+          if (!cfg.base) falta.push('falta o endereco da dash');
+
+          return jsonResponse({
+            ok: true,
+            saude: r?.saude || {},
+            pronto: falta.length === 0,
+            falta,
+            remetente: cfg.remetente || null,
+            // sem o segredo o envio funciona, so nao volta estatistica
+            rastreio: !!(g?.valor || '').trim(),
+            url_webhook: cfg.base ? `${cfg.base}/webhook/resend` : null,
+          }, 200, ch);
+        }
+
         if (partes[1] === 'quiz' && req.method === 'GET') {
           const r = await db.rpc('quiz_admin', { p: { lancamento: slug } });
           return jsonResponse(r, r?.ok === false ? 400 : 200, ch);
@@ -8305,6 +8735,27 @@ export default {
 
     ctx.waitUntil((async () => {
       try {
+        // ---- e-mail: avanca os funis e esvazia a fila
+        //
+        // Roda em TODO tique, de hora em hora. Nao tem janela de
+        // horario como o Instagram: e-mail agendado para as 9h tem que
+        // sair as 9h, e funil que espera 24h tem que andar.
+        try {
+          const t: any = await db.rpc('email_tique', { p: { limite: 2000 } });
+
+          if (Number(t?.na_fila || 0) > 0) {
+            const res: any = await emailEsvaziarFila(db);
+            if (res.erro) {
+              console.log('[email] nao enviou:', res.erro);
+            } else {
+              console.log('[email] enviados', res.mandados,
+                'falhas', res.falhas, 'lotes', res.lotes);
+            }
+          }
+        } catch (e) {
+          console.log('[email] tique falhou', String(e));
+        }
+
         const ativos = await db.select('lancamentos', {
           select: 'slug',
           status: 'in.(captacao,aquecimento,evento,carrinho)',
